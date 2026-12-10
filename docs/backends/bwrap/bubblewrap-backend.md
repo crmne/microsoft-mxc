@@ -297,6 +297,13 @@ regular file is masked by binding `/dev/null` over it (masking a file with a
 tmpfs would replace it with an empty *directory*, changing its type). Paths that
 cannot be stat'd (missing/unreadable) fall back to `--tmpfs`.
 
+A denied path that does not exist on the host is skipped, unless it lies
+beneath a `readwritePaths` entry. Nothing is there to hide, and the workload
+cannot create it, while masking it made bwrap abort the whole sandbox with
+"Can't mkdir parents ... Read-only file system" whenever its parent was a
+read-only bind. Beneath a read-write grant the workload could create the path
+on the host, so it is still masked, and bwrap creates its mount point there.
+
 **Denied paths are resolved through symlinks before masking.** bwrap creates a
 mask by mounting over the destination path, and it cannot create a mount point
 when **any** component of that path — the leaf itself *or* an ancestor directory

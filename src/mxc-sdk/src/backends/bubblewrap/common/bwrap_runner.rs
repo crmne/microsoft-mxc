@@ -1241,6 +1241,13 @@ struct DeniedPlan {
 /// An entry still a symlink after resolution (dangling/unresolvable) is kept and
 /// file-masked with `/dev/null` — nothing resolvable is behind it to leak, and
 /// bwrap tolerates `/dev/null` over a symlink node (whereas `--tmpfs` aborts).
+///
+/// An entry that does not exist on the host is dropped unless it lies beneath a
+/// `readwritePaths` entry. There is nothing to hide, and bwrap cannot create a
+/// mount point inside a read-only bind, so masking it aborted the whole sandbox
+/// ("Can't mkdir parents ... Read-only file system"). Beneath a read-write grant
+/// the workload could create it on the host, so the mask stays and bwrap makes
+/// its mount point there, as before.
 fn resolve_denied_paths(
     policy: &crate::mxc_common::models::ContainerPolicy,
     logger: &mut Logger,
@@ -1249,6 +1256,15 @@ fn resolve_denied_paths(
     let mut out = Vec::with_capacity(policy.denied_paths.len());
     let mut files = HashSet::new();
     for p in &policy.denied_paths {
+        if denied_path_can_be_left_unmasked(policy, p) {
+            let _ = writeln!(
+                logger,
+                "Bubblewrap: deniedPaths entry '{p}' does not exist and the sandbox cannot \
+                 create it; there is nothing to mask."
+            );
+            changed = true;
+            continue;
+        }
         if let Some(resolved) = resolve_through_symlinks(Path::new(p)) {
             let resolved = resolved.to_str().ok_or_else(|| {
                 format!(
@@ -1280,6 +1296,33 @@ fn resolve_denied_paths(
     Ok(DeniedPlan {
         paths: changed.then_some(out),
         files,
+    })
+}
+
+/// Whether a denied path is absent from the host, in every spelling, and lies
+/// outside every read-write grant, so the workload can neither see nor create it.
+fn denied_path_can_be_left_unmasked(
+    policy: &crate::mxc_common::models::ContainerPolicy,
+    denied: &str,
+) -> bool {
+    let spellings = |path: &str| {
+        let mut out = vec![PathBuf::from(path)];
+        if let Some(resolved) = resolve_through_symlinks(Path::new(path)) {
+            out.push(resolved);
+        }
+        out
+    };
+    let denied = spellings(denied);
+    if denied
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok())
+    {
+        return false;
+    }
+    !policy.readwrite_paths.iter().any(|grant| {
+        spellings(grant)
+            .iter()
+            .any(|grant| denied.iter().any(|path| path.starts_with(grant)))
     })
 }
 
@@ -2319,10 +2362,12 @@ mod tests {
         let link = base.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        // Deny .../link/newfile — `newfile` does not exist yet.
+        // Deny .../link/newfile — `newfile` does not exist yet, beneath a
+        // read-write grant where the workload could create it.
         let denied = link.join("newfile");
         let policy = crate::mxc_common::models::ContainerPolicy {
             denied_paths: vec![denied.to_string_lossy().into_owned()],
+            readwrite_paths: vec![base.to_string_lossy().into_owned()],
             ..Default::default()
         };
 
@@ -2361,6 +2406,7 @@ mod tests {
                 subdir.to_string_lossy().into_owned(),
                 missing.to_string_lossy().into_owned(),
             ],
+            readwrite_paths: vec![base.to_string_lossy().into_owned()],
             ..Default::default()
         };
 
@@ -2418,6 +2464,7 @@ mod tests {
         let denied = link.join("missing").join("..").join("secret");
         let policy = crate::mxc_common::models::ContainerPolicy {
             denied_paths: vec![denied.to_string_lossy().into_owned()],
+            readwrite_paths: vec![base.to_string_lossy().into_owned()],
             ..Default::default()
         };
 
@@ -2431,5 +2478,82 @@ mod tests {
             vec![real.join("secret").to_string_lossy().into_owned()],
             "`..` must fold so the mask targets the real denied path, not a bystander"
         );
+    }
+
+    /// A denied path missing from the host, outside every read-write grant, is
+    /// dropped: nothing is there to hide, the workload cannot create it, and
+    /// bwrap cannot make a mount point inside a read-only bind, which used to
+    /// abort the sandbox with "Can't mkdir parents ... Read-only file system".
+    #[cfg(unix)]
+    #[test]
+    fn resolve_denied_paths_drops_a_missing_path_the_sandbox_cannot_create() {
+        use crate::mxc_common::logger::{Logger, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let kept = base.join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let missing = base.join("readonly/never-created");
+        std::fs::create_dir(base.join("readonly")).unwrap();
+
+        let policy = crate::mxc_common::models::ContainerPolicy {
+            denied_paths: vec![
+                missing.to_string_lossy().into_owned(),
+                kept.to_string_lossy().into_owned(),
+            ],
+            readonly_paths: vec![base.join("readonly").to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+
+        let mut logger = Logger::new(Mode::Buffer);
+        let plan = resolve_denied_paths(&policy, &mut logger).expect("must not fail closed");
+        assert_eq!(
+            plan.paths.expect("the missing path must be dropped"),
+            vec![kept.to_string_lossy().into_owned()]
+        );
+        assert!(logger.get_buffer().contains("nothing to mask"));
+    }
+
+    /// Beneath a read-write grant the workload could create the path on the
+    /// host, so it stays masked even though it does not exist yet.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_denied_paths_keeps_a_missing_path_beneath_a_writable_grant() {
+        use crate::mxc_common::logger::{Logger, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let missing = base.join("later/.env");
+
+        let policy = crate::mxc_common::models::ContainerPolicy {
+            denied_paths: vec![missing.to_string_lossy().into_owned()],
+            readwrite_paths: vec![base.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+
+        let mut logger = Logger::new(Mode::Buffer);
+        let plan = resolve_denied_paths(&policy, &mut logger).expect("must not fail closed");
+        assert!(plan.paths.is_none(), "nothing may be dropped or rewritten");
+    }
+
+    /// A writable grant reached through a symlink still counts.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_denied_paths_compares_writable_grants_through_symlinks() {
+        use crate::mxc_common::logger::{Logger, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let policy = crate::mxc_common::models::ContainerPolicy {
+            denied_paths: vec![real.join("secret").to_string_lossy().into_owned()],
+            readwrite_paths: vec![link.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+
+        let mut logger = Logger::new(Mode::Buffer);
+        let plan = resolve_denied_paths(&policy, &mut logger).expect("must not fail closed");
+        assert!(plan.paths.is_none(), "the mask beneath the grant must stay");
     }
 }
