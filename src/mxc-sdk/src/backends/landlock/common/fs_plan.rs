@@ -94,9 +94,11 @@ pub const BASELINE_READ_EXECUTE: &[&str] = &[
     "/usr/lib64",
     "/usr/libexec",
     "/usr/share",
-    "/run/systemd/resolve",
-    "/run/NetworkManager",
-    "/run/resolvconf",
+    "/run/systemd/resolve/stub-resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/resolv.conf",
+    "/run/NetworkManager/no-stub-resolv.conf",
+    "/run/resolvconf/resolv.conf",
     "/mnt/wsl/resolv.conf",
 ];
 

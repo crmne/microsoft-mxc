@@ -195,8 +195,11 @@ Common consequences of this default:
   silence does not prove a cwd is accessible. The hint does not change
   execution or replace Bubblewrap's error.
 - The sandbox can *read* the host's resolver on systemd-resolved,
-  NetworkManager, and resolvconf hosts because the corresponding `/run/...`
-  directories are bound. The common symlink targets *outside* `/run` are
+  NetworkManager, and resolvconf hosts because the resolver files in the
+  corresponding `/run/...` directories are bound, never the directories:
+  `/run/systemd/resolve` also holds systemd-resolved's varlink sockets, which
+  would resolve names, and so carry data out in queries, for a workload
+  without network. The common symlink targets *outside* `/run` are
   covered too: `/var/run/...`-routed `/etc/resolv.conf` symlinks resolve via a
   synthesised `/var/run -> /run` compat symlink, and WSL's
   `/mnt/wsl/resolv.conf` is bound directly. Neither exposes host `/var` or

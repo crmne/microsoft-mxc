@@ -35,8 +35,8 @@ pub(crate) const COMMAND_TAIL: [&str; 3] = ["--", "sh", "-c"];
 /// Notes:
 /// - Missing paths are silently skipped because the runner emits these
 ///   via `--ro-bind-try` (e.g. `/lib32` does not exist on x86_64-only
-///   systems; `/run/systemd/resolve` does not exist on hosts without
-///   systemd-resolved).
+///   systems; `/run/systemd/resolve/stub-resolv.conf` does not exist on
+///   hosts without systemd-resolved).
 /// - On merged-usr distros (modern Debian, Ubuntu, Fedora, Arch) the
 ///   top-level `/bin`, `/sbin`, `/lib*` entries are symlinks pointing
 ///   under `/usr`. `bwrap` follows the source-side symlink, so the
@@ -47,9 +47,12 @@ pub(crate) const COMMAND_TAIL: [&str; 3] = ["--", "sh", "-c"];
 ///   explicitly in `readonlyPaths`.
 /// - We deliberately do NOT bind `/run` wholesale: `/run/user/<uid>`
 ///   holds the caller's D-Bus session socket, keyring sockets, and
-///   ssh-agent socket. We only bind the well-known DNS stub-resolver
-///   directories so the resolver file is *readable* when `/etc/resolv.conf`
-///   is a symlink (the default on systemd-resolved hosts).
+///   ssh-agent socket. We only bind the resolver files the DNS stub-resolver
+///   directories hold, so the file is *readable* when `/etc/resolv.conf`
+///   is a symlink (the default on systemd-resolved hosts). Not the
+///   directories: `/run/systemd/resolve` also holds systemd-resolved's
+///   varlink sockets, through which a workload without network could still
+///   resolve names, and so send data out in DNS queries.
 /// - To keep that file readable when `/etc/resolv.conf` points *outside*
 ///   those dirs, we also synthesise a `/var/run -> /run` compat symlink (for
 ///   `/var/run/...`-routed targets — older RHEL/CentOS-era and some
@@ -88,13 +91,16 @@ const BASELINE_RO_BIND_PATHS: &[&str] = &[
     "/usr/lib64",
     "/usr/libexec",
     "/usr/share",
-    // DNS stub-resolver directories. /etc/resolv.conf is usually a
-    // symlink into one of these on modern Linux distros (systemd-resolved
-    // / NetworkManager / resolvconf). We bind the narrow subdirectories
-    // rather than all of /run to avoid exposing /run/user/<uid>.
-    "/run/systemd/resolve",
-    "/run/NetworkManager",
-    "/run/resolvconf",
+    // DNS stub-resolver files. /etc/resolv.conf is usually a symlink to one
+    // of these on modern Linux distros (systemd-resolved / NetworkManager /
+    // resolvconf). We bind the files alone, never their directories or
+    // /run: /run/systemd/resolve holds resolved's varlink sockets, and
+    // /run/user/<uid> the caller's D-Bus and agent sockets.
+    "/run/systemd/resolve/stub-resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/resolv.conf",
+    "/run/NetworkManager/no-stub-resolv.conf",
+    "/run/resolvconf/resolv.conf",
     // WSL generates its resolv.conf here and points /etc/resolv.conf at
     // it. Bind just this single file (not /mnt) so DNS works under WSL
     // without exposing the Windows drive mounts. Skipped on non-WSL hosts
@@ -1709,17 +1715,18 @@ mod tests {
         }
     }
 
-    /// DNS stub-resolver dirs must be in the baseline so an `/etc/resolv.conf`
+    /// DNS stub-resolver files must be in the baseline so an `/etc/resolv.conf`
     /// symlink has a target to resolve to. Emitted via `--ro-bind-try` so hosts
     /// without systemd-resolved / NetworkManager / resolvconf still build a
     /// valid argument vector.
     #[test]
-    fn baseline_includes_dns_stub_resolver_dirs() {
+    fn baseline_includes_dns_stub_resolver_files() {
         let args = build_args(&base_request(), None);
         for path in [
-            "/run/systemd/resolve",
-            "/run/NetworkManager",
-            "/run/resolvconf",
+            "/run/systemd/resolve/stub-resolv.conf",
+            "/run/systemd/resolve/resolv.conf",
+            "/run/NetworkManager/resolv.conf",
+            "/run/resolvconf/resolv.conf",
         ] {
             let found = args
                 .windows(3)
@@ -1729,6 +1736,28 @@ mod tests {
                 "baseline must emit `--ro-bind-try {} {}` so the sandbox can read \
                  /etc/resolv.conf when it is a symlink",
                 path, path
+            );
+        }
+    }
+
+    /// The directories holding the resolver files also hold sockets, such as
+    /// systemd-resolved's varlink one, which would resolve names for a
+    /// workload without network.
+    #[test]
+    fn resolver_directories_are_never_bound_whole() {
+        let args = build_args(&base_request(), None);
+        for dir in [
+            "/run",
+            "/run/systemd",
+            "/run/systemd/resolve",
+            "/run/NetworkManager",
+            "/run/resolvconf",
+        ] {
+            assert!(
+                !args.windows(2).any(|w| {
+                    matches!(w[0].as_str(), "--bind" | "--ro-bind" | "--ro-bind-try") && w[1] == dir
+                }),
+                "{dir} must not be bound whole"
             );
         }
     }

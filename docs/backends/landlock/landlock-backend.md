@@ -92,7 +92,7 @@ access away, so the policy maps onto it as follows:
 |--------|-----------------|
 | `readonlyPaths` | read, list, execute |
 | `readwritePaths` | read, list, execute, write, truncate, create, remove, rename, connect to Unix sockets (ABI 9) |
-| Baseline (Bubblewrap's `/usr/bin`, `/usr/lib`, the allowlisted entries under `/etc`, `/run/systemd/resolve`, ...) | read, list, execute |
+| Baseline (Bubblewrap's `/usr/bin`, `/usr/lib`, the allowlisted entries under `/etc`, `/run/systemd/resolve/stub-resolv.conf`, ...) | read, list, execute |
 | `/dev/null`, `/dev/full`, `/dev/tty` | read, write, truncate, `ioctl` |
 | `/dev/zero`, `/dev/random`, `/dev/urandom` | read |
 | `/proc` | read, list |
