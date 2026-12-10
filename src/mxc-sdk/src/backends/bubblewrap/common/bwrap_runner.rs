@@ -530,11 +530,13 @@ impl BubblewrapScriptRunner {
 
         // 2. Build the bwrap argument vector. `denied_files` is the file-mask
         //    subset classified during symlink resolution (see
-        //    [`resolve_denied_paths`]).
+        //    [`resolve_denied_paths`]). The shared `/etc` entries are read
+        //    from the host here, as close to the mount as the masks are.
         let mut args = bwrap_command::build_args_classified_with_mode(
             request,
             proxy_address,
             denied_files,
+            &crate::mxc_common::etc_allowlist::host_entries(),
             network_mode,
         );
         // Tells the workload's exit from bwrap failing before it started.

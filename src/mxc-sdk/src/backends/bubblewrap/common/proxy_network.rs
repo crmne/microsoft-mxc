@@ -2848,8 +2848,8 @@ mod tests {
         // otherwise expose the host's own /etc/hosts.
         let mut args = vec![
             "--ro-bind-try".to_string(),
-            "/etc".to_string(),
-            "/etc".to_string(),
+            "/etc/hosts".to_string(),
+            "/etc/hosts".to_string(),
             "--bind".to_string(),
             "/etc/hosts".to_string(),
             "/etc/hosts".to_string(),
@@ -2892,7 +2892,7 @@ mod tests {
     fn hosts_bind_requires_a_command_separator() {
         // Appending blindly to an argument list with no separator would pass
         // the bind to the workload as arguments and leave it unpinned.
-        let mut args = vec!["--ro-bind-try".to_string(), "/etc".to_string()];
+        let mut args = vec!["--ro-bind-try".to_string(), "/etc/hosts".to_string()];
         assert!(insert_hosts_bind(&mut args, "/tmp/pin/hosts").is_err());
     }
 
@@ -3547,8 +3547,8 @@ mod tests {
             "FOO".to_string(),
             "--".to_string(),
             "--ro-bind-try".to_string(),
-            "/etc".to_string(),
-            "/etc".to_string(),
+            "/etc/hosts".to_string(),
+            "/etc/hosts".to_string(),
         ];
         args.extend(command_tail());
         let decoy = 2;

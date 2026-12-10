@@ -148,10 +148,10 @@ Bubblewrap creates a namespace-isolated process by:
 1. Unsharing user, PID, IPC, and UTS namespaces (`--unshare-*`)
 2. Bind-mounting a **minimal deny-by-default baseline** read-only into the
    sandbox (`/bin`, `/sbin`, `/lib*`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`,
-   `/usr/libexec`, `/usr/share`, `/etc`, plus DNS stub-resolver dirs
-   under `/run`). Everything else on the host — including the caller's
-   `$HOME`, `/root`, `/opt`, `/var`, `/sys`, and `/run/user/<uid>` — is
-   invisible inside the sandbox.
+   `/usr/libexec`, `/usr/share`, an allowlist of entries under `/etc`, plus
+   DNS stub-resolver dirs under `/run`). Everything else on the host —
+   including the rest of `/etc`, the caller's `$HOME`, `/root`, `/opt`,
+   `/var`, `/sys`, and `/run/user/<uid>` — is invisible inside the sandbox.
 3. Layering filesystem policy overrides (read-write, read-only, denied paths)
 4. Setting up minimal `/dev`, `/proc`, and `/tmp`
 5. Clearing the environment and applying only requested variables
@@ -215,10 +215,33 @@ Common consequences of this default:
   Reading the file is not the same as reaching the nameserver it names — see
   [Loopback resolvers](#loopback-resolvers).
 
-Files in `/etc` that contain secrets (`/etc/shadow`, `/etc/sudoers`,
-`/etc/ssh/ssh_host_*_key`) are mode `0400` / `0640` `root` and remain
-unreadable to a non-root caller — user-namespace UID mapping does not
-bypass kernel DAC.
+### What the sandbox sees of `/etc`
+
+The workload runs as the caller's user, so file permissions do not keep it
+out of anything that user can read. That makes `/etc` unsafe to share whole:
+containers routinely mount the application's own secrets there, owned by the
+user the application runs as (`/etc/<app>/` configuration with database
+passwords, cloud credentials such as a service account key, Docker and
+Kubernetes secrets). The sandbox therefore gets an `/etc` directory of its
+own holding only the entries in `ETC_ALLOWLIST`
+(`src/mxc-sdk/src/core/mxc_common/etc_allowlist.rs`, each with the reason it
+is there): the dynamic linker's cache, `passwd` and `group`, the resolver and
+NSS configuration, time zone and locale, the TLS trust stores (never
+`ssl/private` or `pki/tls/private`), Debian's `alternatives`, fonts, and the
+configuration a few programs keep there (ImageMagick's policy, LibreOffice,
+Java, Python). The list was taken from tracing `sh`, `bash`, Python (TLS,
+locale, `sqlite3`), Ruby, Node, Java, git, curl, OpenSSL, LibreOffice
+headless, poppler, ImageMagick, fontconfig, and ffmpeg on Debian and Arch,
+and from the symlinks under `/usr` that point into `/etc`.
+
+Anything else under `/etc` does not exist in the sandbox: opening it fails
+with `ENOENT`. A host symlink on the list is recreated as the same symlink,
+never followed, so it shows only what its target already shares, and
+`/etc/resolv.conf` still leads to the file the resolver pin covers.
+
+To share more, list it in `readonlyPaths`: `"/etc/gitconfig"` for one file,
+or `"/etc"` for the whole directory as before this change. `deniedPaths`
+still wins beneath either, as it does beneath any grant.
 
 ## Configuration
 
@@ -974,8 +997,8 @@ Test configs are in `tests/configs/bubblewrap_*.json`.
 
 - **Linux only** — Bubblewrap requires Linux kernel namespaces
 - **Deny-by-default filesystem** — the sandbox sees a minimal allowlist
-  of host paths (system binaries, libs, `/etc`, DNS stub-resolver dirs)
-  and nothing else. `$HOME`, `/opt`, `/var`, `/sys`, `/run/user/<uid>`,
+  of host paths (system binaries, libs, allowlisted entries under `/etc`,
+  DNS stub-resolver dirs) and nothing else. `$HOME`, `/opt`, `/var`, `/sys`, `/run/user/<uid>`,
   and `/usr/local` are invisible unless explicitly listed in
   `readonlyPaths` / `readwritePaths`. There is no separate rootfs — the
   visible paths are bind-mounted from the host.

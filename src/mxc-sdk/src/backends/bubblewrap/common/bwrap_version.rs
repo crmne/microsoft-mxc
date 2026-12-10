@@ -38,7 +38,7 @@ use crate::bwrap_common::probe_exec::{self, CapturedOutput};
 ///
 /// | Flag         | First `bwrap` release |
 /// |--------------|-----------------------|
-/// | `--bind`, `--ro-bind`, `--dev`, `--proc`, `--tmpfs`, `--symlink`, `--chdir`, `--setenv`, `--unshare-*` | 0.1.0 |
+/// | `--bind`, `--ro-bind`, `--dev`, `--proc`, `--tmpfs`, `--dir`, `--symlink`, `--chdir`, `--setenv`, `--unshare-*` | 0.1.0 |
 /// | `--ro-bind-try` (deny-by-default baseline mounts) | 0.3.1 |
 /// | `--die-with-parent` (descendants die with the sandbox) | 0.4.0 |
 /// | `--clearenv` (minimal sandbox environment) | **0.5.0** |

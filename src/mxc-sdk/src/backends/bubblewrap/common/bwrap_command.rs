@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::mxc_common::etc_allowlist::{self, EtcEntry, EtcEntryKind};
 use crate::mxc_common::filesystem_resolve::FsIntent;
 #[cfg(any(target_os = "linux", test))]
 use crate::mxc_common::models::ContainerPolicy;
@@ -61,12 +62,14 @@ pub(crate) const COMMAND_TAIL: [&str; 3] = ["--", "sh", "-c"];
 ///   namespace, so these binds alone leave names unresolvable. Reaching such
 ///   a resolver is what `proxy_network::ResolverPin` does, by pointing the
 ///   sandbox at slirp's forwarder.
-/// - `/etc` is bound whole because cherry-picking files (`passwd`,
-///   `nsswitch.conf`, `ssl/`, `ld.so.conf*`, …) is fragile and breaks
-///   tools that read other config files. Files with sensitive contents
-///   (`/etc/shadow`, `/etc/sudoers`, `/etc/ssh/ssh_host_*_key`) are mode
-///   `0400` / `0640` root and remain unreadable to a non-root caller —
-///   user-namespace UID mapping does not bypass kernel DAC.
+/// - `/etc` is NOT bound whole. The workload runs as the caller's user, so
+///   file permissions do not keep it out of what that user owns, and
+///   containers routinely mount the caller's own secrets under `/etc`
+///   (`/etc/<app>/`, cloud credentials, Docker and Kubernetes secrets). The
+///   sandbox gets a directory of its own at `/etc` holding only the entries
+///   in [`etc_allowlist::ETC_ALLOWLIST`], so anything else there is absent.
+///   Callers who need more list it in `readonlyPaths`; `/etc` itself
+///   restores the whole directory.
 const BASELINE_RO_BIND_PATHS: &[&str] = &[
     // Top-level executable / library dirs (symlinks under /usr on
     // merged-usr distros, real directories on Alpine and older Debian).
@@ -85,9 +88,6 @@ const BASELINE_RO_BIND_PATHS: &[&str] = &[
     "/usr/lib64",
     "/usr/libexec",
     "/usr/share",
-    // System configuration (ld.so config, certs, resolv.conf, hosts,
-    // passwd, group, machine-id, …). See module-level note on DAC.
-    "/etc",
     // DNS stub-resolver directories. /etc/resolv.conf is usually a
     // symlink into one of these on modern Linux distros (systemd-resolved
     // / NetworkManager / resolvconf). We bind the narrow subdirectories
@@ -101,6 +101,12 @@ const BASELINE_RO_BIND_PATHS: &[&str] = &[
     // because the baseline is emitted via `--ro-bind-try`.
     "/mnt/wsl/resolv.conf",
 ];
+
+/// Destinations bwrap creates itself rather than binding from the host: the
+/// virtual filesystems, the compat link, and the directory holding the
+/// shared `/etc` entries.
+#[cfg(any(target_os = "linux", test))]
+const SYNTHETIC_DESTINATIONS: [&str; 5] = ["/dev", "/proc", "/tmp", "/var/run", "/etc"];
 
 /// The compatibility symlink the sandbox gets in place of a real `/var/run`,
 /// and the directory it points at.
@@ -130,7 +136,7 @@ pub(crate) fn resolver_target_without_matching_mount(
     for mount in BASELINE_RO_BIND_PATHS
         .iter()
         .copied()
-        .chain(["/dev", "/proc", "/tmp", "/var/run"])
+        .chain(SYNTHETIC_DESTINATIONS)
         .chain(policy_mounts.clone())
     {
         if !mount.starts_with('/')
@@ -313,7 +319,7 @@ pub(crate) fn cwd_without_matching_mount(request: &ExecutionRequest) -> Option<S
     let mounts = BASELINE_RO_BIND_PATHS
         .iter()
         .copied()
-        .chain(["/dev", "/proc", "/tmp", "/var/run"])
+        .chain(SYNTHETIC_DESTINATIONS)
         .chain(
             request
                 .policy
@@ -431,14 +437,25 @@ pub fn build_args_classified(
     denied_files: &HashSet<String>,
 ) -> Vec<String> {
     let network_mode = ResolvedNetworkMode::from_request(request, proxy_address.is_some());
-    build_args_classified_with_mode(request, proxy_address, denied_files, network_mode)
+    build_args_classified_with_mode(
+        request,
+        proxy_address,
+        denied_files,
+        &etc_allowlist::literal_entries(),
+        network_mode,
+    )
 }
 
 /// Build Bubblewrap arguments using a previously resolved network mode.
+///
+/// `etc` is what the sandbox's `/etc` holds: the runner passes
+/// [`etc_allowlist::host_entries`], which keeps the host's symlinks as links;
+/// the I/O-free entry points pass [`etc_allowlist::literal_entries`].
 pub(crate) fn build_args_classified_with_mode(
     request: &ExecutionRequest,
     proxy_address: Option<&ProxyAddress>,
     denied_files: &HashSet<String>,
+    etc: &[EtcEntry],
     network_mode: ResolvedNetworkMode,
 ) -> Vec<String> {
     // -- Namespace isolation (all unshared by default) ---------------------
@@ -486,6 +503,7 @@ pub(crate) fn build_args_classified_with_mode(
     for path in BASELINE_RO_BIND_PATHS {
         args.extend(["--ro-bind-try".into(), (*path).into(), (*path).into()]);
     }
+    push_etc_entries(&mut args, etc);
 
     // Recreate the standard `/var/run -> /run` compatibility symlink. Some
     // distros (older RHEL/CentOS-era, some container images) write
@@ -575,6 +593,38 @@ pub(crate) fn build_args_classified_with_mode(
     args.push(request.script_code.clone());
 
     args
+}
+
+/// Lay down the sandbox's own `/etc`: an empty directory, then each shared
+/// entry. A symlink is recreated rather than followed, so `/etc/resolv.conf`
+/// still leads to the file the resolver pin covers, and a link never brings
+/// in more than its target's own share. Each directory on the way to an
+/// entry is created first; left to bwrap, it would be private to the owner.
+fn push_etc_entries(args: &mut Vec<String>, etc: &[EtcEntry]) {
+    let mut dirs = vec!["/etc".to_string()];
+    args.extend(["--dir".into(), "/etc".into()]);
+    for entry in etc {
+        let path = entry.path();
+        let mut missing = Vec::new();
+        let mut parent = std::path::Path::new(&path).parent();
+        while let Some(dir) = parent.and_then(|dir| dir.to_str()) {
+            if dirs.iter().any(|known| known == dir) {
+                break;
+            }
+            missing.push(dir.to_string());
+            parent = std::path::Path::new(dir).parent();
+        }
+        for dir in missing.into_iter().rev() {
+            args.extend(["--dir".into(), dir.clone()]);
+            dirs.push(dir);
+        }
+        match &entry.kind {
+            EtcEntryKind::Share => args.extend(["--ro-bind-try".into(), path.clone(), path]),
+            EtcEntryKind::Link(target) => {
+                args.extend(["--symlink".into(), target.clone(), path]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1589,7 +1639,6 @@ mod tests {
             "/usr/bin",
             "/usr/lib",
             "/usr/share",
-            "/etc",
         ];
         for path in required {
             let found = args
@@ -1750,8 +1799,8 @@ mod tests {
 
         let baseline_etc = args
             .windows(3)
-            .position(|w| w[0] == "--ro-bind-try" && w[1] == "/etc" && w[2] == "/etc")
-            .expect("baseline /etc bind missing");
+            .rposition(|w| w[0] == "--ro-bind-try" && w[1].starts_with("/etc/"))
+            .expect("baseline /etc entries missing");
         let policy_bind = args
             .windows(3)
             .position(|w| w[0] == "--bind" && w[1] == "/etc/policy-writable")
@@ -1760,9 +1809,183 @@ mod tests {
         assert!(
             policy_bind > baseline_etc,
             "policy mount at /etc/policy-writable (pos {}) must come after \
-             baseline /etc bind (pos {}) so the policy mount wins",
+             the baseline /etc entries (pos {}) so the policy mount wins",
             policy_bind,
             baseline_etc
         );
+    }
+
+    // ------- The sandbox's own /etc ----------------------------------------
+
+    fn mounts_at<'a>(args: &'a [String], dest: &str) -> Vec<&'a [String]> {
+        args.windows(3)
+            .filter(|w| {
+                matches!(
+                    w[0].as_str(),
+                    "--bind" | "--ro-bind" | "--ro-bind-try" | "--symlink"
+                ) && w[2] == dest
+            })
+            .collect()
+    }
+
+    /// The host's `/etc` is never bound whole: a sandbox runs as the caller,
+    /// so whatever the caller owns there (a container's mounted credentials)
+    /// would be readable. The sandbox gets a directory of its own instead.
+    #[test]
+    fn etc_is_a_directory_of_its_own_not_the_hosts() {
+        let args = build_args(&base_request(), None);
+        assert!(
+            mounts_at(&args, "/etc").is_empty(),
+            "the host's /etc must not be bound: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--dir", "/etc"]),
+            "the sandbox must get an /etc of its own: {args:?}"
+        );
+    }
+
+    /// Only allowlisted entries reach the sandbox; an operator's own directory
+    /// or file under `/etc` does not, whatever its permissions.
+    #[test]
+    fn only_allowlisted_etc_entries_are_shared() {
+        let args = build_args(&base_request(), None);
+        for listed in [
+            "/etc/ld.so.cache",
+            "/etc/passwd",
+            "/etc/ssl/certs",
+            "/etc/fonts",
+        ] {
+            assert_eq!(
+                mounts_at(&args, listed),
+                vec![&["--ro-bind-try".to_string(), listed.into(), listed.into()][..]],
+                "{listed} must be shared read-only"
+            );
+        }
+        for unlisted in [
+            "/etc/google-cloud",
+            "/etc/google-cloud/service-account.json",
+            "/etc/myapp",
+            "/etc/shadow",
+            "/etc/ssl",
+            "/etc/ssl/private",
+            "/etc/machine-id",
+            "/etc/environment",
+        ] {
+            assert!(
+                mounts_at(&args, unlisted).is_empty(),
+                "{unlisted} must not be shared: {args:?}"
+            );
+        }
+        for arg in &args {
+            assert!(
+                !(arg.starts_with("/etc/") && arg.contains('*')),
+                "a pattern must never reach bwrap: {arg}"
+            );
+        }
+    }
+
+    /// A host symlink is recreated, not followed: `/etc/resolv.conf` has to
+    /// stay a link for the resolver pin, which mounts over its target, to be
+    /// what the workload reads.
+    #[test]
+    fn a_linked_etc_entry_is_recreated_as_a_link() {
+        let etc = vec![
+            EtcEntry {
+                name: "resolv.conf".into(),
+                kind: EtcEntryKind::Link("../run/systemd/resolve/stub-resolv.conf".into()),
+            },
+            EtcEntry {
+                name: "passwd".into(),
+                kind: EtcEntryKind::Share,
+            },
+        ];
+        let args = build_args_classified_with_mode(
+            &base_request(),
+            None,
+            &HashSet::new(),
+            &etc,
+            ResolvedNetworkMode::Isolated,
+        );
+        assert_eq!(
+            mounts_at(&args, "/etc/resolv.conf"),
+            vec![
+                &[
+                    "--symlink".to_string(),
+                    "../run/systemd/resolve/stub-resolv.conf".into(),
+                    "/etc/resolv.conf".into()
+                ][..]
+            ]
+        );
+        assert_eq!(mounts_at(&args, "/etc/passwd").len(), 1);
+    }
+
+    /// Directories on the way to a nested entry are created before it, once.
+    #[test]
+    fn nested_etc_entries_get_their_directories_first() {
+        let args = build_args(&base_request(), None);
+        let dir = args
+            .windows(2)
+            .position(|w| w == ["--dir", "/etc/ssl"])
+            .expect("/etc/ssl must be created");
+        let certs = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind-try" && w[2] == "/etc/ssl/certs")
+            .expect("/etc/ssl/certs must be shared");
+        assert!(dir < certs);
+        assert_eq!(
+            args.windows(2)
+                .filter(|w| w == &["--dir", "/etc/ssl"])
+                .count(),
+            1
+        );
+        let etc = args
+            .windows(2)
+            .position(|w| w == ["--dir", "/etc"])
+            .unwrap();
+        assert!(etc < dir);
+    }
+
+    /// A caller can still share the whole of `/etc` by naming it, and a
+    /// denied path beneath it still wins.
+    #[test]
+    fn naming_etc_shares_it_whole_and_a_denied_path_still_wins() {
+        let mut r = base_request();
+        r.policy.readonly_paths = vec!["/etc".into()];
+        r.policy.denied_paths = vec!["/etc/google-cloud".into()];
+        let args = build_args(&r, None);
+
+        let whole = policy_mount_pos(&args, "--ro-bind", "/etc");
+        let last_entry = args
+            .windows(3)
+            .rposition(|w| w[0] == "--ro-bind-try" && w[2].starts_with("/etc/"))
+            .unwrap();
+        let denied = policy_mount_pos(&args, "--tmpfs", "/etc/google-cloud");
+        assert!(
+            whole > last_entry,
+            "the policy's /etc must replace the entries"
+        );
+        assert!(
+            denied > whole,
+            "the denial must land on top of /etc: {args:?}"
+        );
+    }
+
+    /// One more file can be shared without the rest of `/etc`.
+    #[test]
+    fn a_single_etc_file_can_be_added() {
+        let mut r = base_request();
+        r.policy.readonly_paths = vec!["/etc/gitconfig".into()];
+        let args = build_args(&r, None);
+        assert_eq!(
+            mounts_at(&args, "/etc/gitconfig"),
+            vec![
+                &[
+                    "--ro-bind".to_string(),
+                    "/etc/gitconfig".into(),
+                    "/etc/gitconfig".into()
+                ][..]
+            ]
+        );
+        assert!(mounts_at(&args, "/etc").is_empty());
     }
 }

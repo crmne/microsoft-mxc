@@ -10,9 +10,9 @@
 //!
 //! - grants each `readonlyPaths` entry read and execute, and each
 //!   `readwritePaths` entry read, execute, and write;
-//! - grants the same baseline Bubblewrap mounts (`/usr/bin`, `/usr/lib`,
-//!   `/etc`, ...), the device files its `--dev` provides, `/proc`, and a
-//!   private temporary directory;
+//! - grants the same baseline Bubblewrap mounts (`/usr/bin`, `/usr/lib`, the
+//!   allowlisted entries under `/etc`, ...), the device files its `--dev`
+//!   provides, `/proc`, and a private temporary directory;
 //! - honours a `deniedPaths` entry beneath a baseline grant by replacing that
 //!   grant with grants on its other entries, since the baseline is MXC's
 //!   choice and only reads;
@@ -26,6 +26,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::mxc_common::etc_allowlist::{self, EtcEntryKind};
 
 /// The access a grant carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,7 +78,8 @@ pub struct FsPlan {
 
 /// Read-only system paths every sandbox gets: the same list as Bubblewrap's
 /// `BASELINE_RO_BIND_PATHS`, for the same reasons. Missing entries are
-/// skipped.
+/// skipped. `/etc` is not among them: only the entries in
+/// [`etc_allowlist::ETC_ALLOWLIST`] are granted, as Bubblewrap shares them.
 pub const BASELINE_READ_EXECUTE: &[&str] = &[
     "/bin",
     "/sbin",
@@ -91,7 +94,6 @@ pub const BASELINE_READ_EXECUTE: &[&str] = &[
     "/usr/lib64",
     "/usr/libexec",
     "/usr/share",
-    "/etc",
     "/run/systemd/resolve",
     "/run/NetworkManager",
     "/run/resolvconf",
@@ -183,6 +185,15 @@ pub fn plan(paths: &PolicyPaths<'_>, private_tmp: Option<&Path>) -> Result<FsPla
     };
     for path in BASELINE_READ_EXECUTE {
         add_baseline(path, Access::ReadExecute);
+    }
+    // A link gets no grant of its own. Landlock judges the file it reaches by
+    // that file's grants, so `/etc/resolv.conf` reads its target only when the
+    // target is shared already, as Bubblewrap's recreated link does; granting
+    // the canonical path would share whatever an operator pointed it at.
+    for entry in etc_allowlist::host_entries() {
+        if entry.kind == EtcEntryKind::Share {
+            add_baseline(&entry.path(), Access::ReadExecute);
+        }
     }
     for path in BASELINE_DEVICES_READ_WRITE {
         add_baseline(path, Access::ReadWriteDevice);
@@ -330,8 +341,12 @@ mod tests {
         assert_eq!(grant_for(&plan, &ro).unwrap().access, Access::ReadExecute);
         assert_eq!(grant_for(&plan, &rw).unwrap().access, Access::ReadWrite);
         assert_eq!(
-            grant_for(&plan, Path::new("/etc")).unwrap().access,
+            grant_for(&plan, Path::new("/etc/passwd")).unwrap().access,
             Access::ReadExecute
+        );
+        assert!(
+            grant_for(&plan, Path::new("/etc")).is_none(),
+            "the host's /etc must not be granted whole"
         );
         assert_eq!(
             grant_for(&plan, Path::new("/dev/null")).unwrap().access,
@@ -471,6 +486,44 @@ mod tests {
         assert_eq!(
             grant_for(&plan, tmp.path()).unwrap().access,
             Access::ReadWrite
+        );
+    }
+
+    /// Nothing under `/etc` is granted except the allowlist: an operator's
+    /// own directory there, readable by the caller, stays out.
+    #[test]
+    fn only_allowlisted_etc_entries_are_granted() {
+        let plan = plan(&PolicyPaths::default(), None).unwrap();
+        for grant in &plan.grants {
+            let Ok(rest) = grant.path.strip_prefix("/etc") else {
+                continue;
+            };
+            let rest = rest.to_string_lossy();
+            assert!(
+                etc_allowlist::host_entries().iter().any(
+                    |entry| rest == entry.name || rest.starts_with(&format!("{}/", entry.name))
+                ),
+                "{} is granted but not allowlisted",
+                grant.path.display()
+            );
+        }
+    }
+
+    /// Naming `/etc` grants it whole, the caller's explicit choice.
+    #[test]
+    fn naming_etc_grants_it_whole() {
+        let readonly = vec!["/etc".to_string()];
+        let plan = plan(
+            &PolicyPaths {
+                readonly: &readonly,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            grant_for(&plan, Path::new("/etc")).unwrap().access,
+            Access::ReadExecute
         );
     }
 }

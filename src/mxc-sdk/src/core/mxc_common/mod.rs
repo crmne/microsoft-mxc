@@ -11,6 +11,7 @@ pub mod config_parser;
 pub mod default_env;
 pub mod encoding;
 pub mod error;
+pub mod etc_allowlist;
 pub mod exec_stream;
 pub mod filesystem_access;
 pub mod filesystem_canonical;
