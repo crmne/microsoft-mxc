@@ -548,6 +548,15 @@ impl BubblewrapScriptRunner {
             }
         };
         args.splice(0..0, workload_status.args());
+        // SECURITY: with piped stdio the workload needs no terminal, so it gets
+        // a session of its own and cannot reach the caller's controlling
+        // terminal to inject input into it (TIOCSTI). PTY runs have their own
+        // terminal, and Inherit mode shares the caller's on purpose.
+        // `--die-with-parent` and the PID namespace still take the session
+        // down with bwrap.
+        if stdio == StdioMode::Pipes {
+            args.insert(0, "--new-session".into());
+        }
         let mut network_startup = match proxy_network.as_ref() {
             Some(network) => match network.configure_bwrap(&mut args, logger) {
                 Ok(startup) => Some(startup),

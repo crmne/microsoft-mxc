@@ -39,6 +39,7 @@ use crate::bwrap_common::probe_exec::{self, CapturedOutput};
 /// | Flag         | First `bwrap` release |
 /// |--------------|-----------------------|
 /// | `--bind`, `--ro-bind`, `--dev`, `--proc`, `--tmpfs`, `--dir`, `--symlink`, `--chdir`, `--setenv`, `--unshare-*` | 0.1.0 |
+/// | `--new-session`, `--unshare-cgroup-try` | 0.1.x, both before 0.2.0 |
 /// | `--ro-bind-try` (deny-by-default baseline mounts) | 0.3.1 |
 /// | `--die-with-parent` (descendants die with the sandbox) | 0.4.0 |
 /// | `--clearenv` (minimal sandbox environment) | **0.5.0** |
@@ -337,6 +338,7 @@ const NAMESPACE_PROBE_ARGS: &[&str] = &[
     "--unshare-pid",
     "--unshare-ipc",
     "--unshare-uts",
+    "--unshare-cgroup-try",
     "--unshare-net",
     "--die-with-parent",
     "--ro-bind",

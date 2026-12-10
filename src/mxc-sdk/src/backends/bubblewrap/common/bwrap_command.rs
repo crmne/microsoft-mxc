@@ -474,10 +474,18 @@ pub(crate) fn build_args_classified_with_mode(
     // because bwrap empties the capability sets before exec — asserted by
     // run_bwrap_network_proxy_test.sh, explained in
     // docs/backends/bwrap/bubblewrap-backend.md.
+    // `--unshare-cgroup-try` keeps the host's cgroup path out of
+    // /proc/self/cgroup; it is skipped where the kernel lacks cgroup
+    // namespaces.
     args.extend(
-        ["--unshare-pid", "--unshare-ipc", "--unshare-uts"]
-            .into_iter()
-            .map(String::from),
+        [
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+        ]
+        .into_iter()
+        .map(String::from),
     );
 
     // `--unshare-pid` alone does not make killing our `bwrap` handle tear the
@@ -1071,6 +1079,34 @@ mod tests {
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"--unshare-ipc".to_string()));
         assert!(args.contains(&"--unshare-uts".to_string()));
+        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
+    }
+
+    /// A workload runs as the caller's user, so only its own PID namespace,
+    /// with a procfs mounted for that namespace, keeps it from listing and
+    /// signalling the caller's other processes. A bind of the host's /proc
+    /// would show them all again. tests/scripts/run_bwrap_isolation_test.sh
+    /// checks the same on a real sandbox.
+    #[test]
+    fn proc_is_mounted_fresh_for_the_sandboxs_own_pid_namespace() {
+        for mode_request in [base_request(), {
+            let mut request = base_request();
+            request.policy.resources = Some(Default::default());
+            request
+        }] {
+            let args = build_args(&mode_request, None);
+            assert!(args.contains(&"--unshare-pid".to_string()));
+            assert!(args.windows(2).any(|w| w == ["--proc", "/proc"]));
+            assert!(
+                !args.windows(2).any(|w| {
+                    matches!(
+                        w[0].as_str(),
+                        "--bind" | "--ro-bind" | "--ro-bind-try" | "--dev-bind"
+                    ) && (w[1] == "/proc" || w[1].starts_with("/proc/"))
+                }),
+                "the host's /proc must never be bound: {args:?}"
+            );
+        }
     }
 
     /// Dropping this flag silently reintroduces a real leak: a backgrounded
